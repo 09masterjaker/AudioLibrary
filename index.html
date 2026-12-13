@@ -151,6 +151,14 @@ button:disabled {
     background: #666;
 }
 
+.delete-button {
+    background: #8a2b2b;
+}
+
+.delete-button:hover {
+    background: #b33a3a;
+}
+
 audio {
     width: 100%;
     height: 35px;
@@ -374,7 +382,15 @@ function renderFiles() {
 
         renameButton.onclick = () => renameFile(file);
 
-        actions.append(copyButton, renameButton);
+        // DELETE
+
+        const deleteButton = document.createElement("button");
+        deleteButton.textContent = "Delete";
+        deleteButton.className = "delete-button";
+
+        deleteButton.onclick = () => deleteFile(file);
+
+        actions.append(copyButton, renameButton, deleteButton);
 
         top.append(info, actions);
         card.append(top);
@@ -439,6 +455,50 @@ async function renameFile(file) {
     } catch (error) {
 
         alert("Could not rename file:\n" + error.message);
+
+    }
+
+}
+
+
+// DELETE FILE
+
+async function deleteFile(file) {
+
+    const confirmed = confirm(
+        `Permanently delete "${file.name}"?\n\n` +
+        "Any links to this file will stop working. This cannot be undone."
+    );
+
+    if (!confirmed) {
+        return;
+    }
+
+    try {
+
+        const response = await fetch("/api/delete", {
+
+            method: "POST",
+
+            headers: {
+                "Content-Type": "application/json"
+            },
+
+            body: JSON.stringify({
+                path: file.path
+            })
+
+        });
+
+        if (!response.ok) {
+            throw new Error(await response.text());
+        }
+
+        await loadFiles();
+
+    } catch (error) {
+
+        alert("Could not delete file:\n" + error.message);
 
     }
 
