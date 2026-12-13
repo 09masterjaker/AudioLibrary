@@ -268,11 +268,14 @@ class AudioHandler(SimpleHTTPRequestHandler):
                     continue
 
                 relative = file.relative_to(ROOT).as_posix()
+                info = file.stat()
 
                 files.append({
                     "name": file.name,
                     "path": relative,
-                    "type": file.suffix.lower()
+                    "type": file.suffix.lower(),
+                    "size": info.st_size,
+                    "modified": info.st_mtime
                 })
 
             files.sort(key=lambda x: x["path"].lower())
