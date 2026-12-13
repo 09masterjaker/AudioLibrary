@@ -57,6 +57,20 @@ select {
     width: 130px;
 }
 
+#sort {
+    width: 200px;
+}
+
+.meta {
+    color: #888;
+    font-size: 12px;
+    margin-top: 4px;
+}
+
+#measureStatus:empty {
+    display: none;
+}
+
 .upload-area {
     display: flex;
     align-items: center;
@@ -180,7 +194,7 @@ audio {
         flex-direction: column;
     }
 
-    select {
+    select, #sort {
         width: 100%;
     }
 
@@ -225,6 +239,17 @@ audio {
             <option value=".midi">MIDI</option>
         </select>
 
+        <select id="sort">
+            <option value="name-asc">Sort: Name (A to Z)</option>
+            <option value="name-desc">Sort: Name (Z to A)</option>
+            <option value="size-desc">Sort: Size (largest first)</option>
+            <option value="size-asc">Sort: Size (smallest first)</option>
+            <option value="length-desc">Sort: Length (longest first)</option>
+            <option value="length-asc">Sort: Length (shortest first)</option>
+            <option value="date-desc">Sort: Modified (newest first)</option>
+            <option value="date-asc">Sort: Modified (oldest first)</option>
+        </select>
+
     </div>
 
     <div class="upload-area">
@@ -246,6 +271,8 @@ audio {
     <div class="stats" id="stats">
         Loading library...
     </div>
+
+    <div class="stats" id="measureStatus"></div>
 
     <div id="files"></div>
 
@@ -274,6 +301,7 @@ async function loadFiles() {
         audioFiles = await response.json();
 
         renderFiles();
+        measureLengths();
 
     } catch (error) {
 
@@ -281,6 +309,237 @@ async function loadFiles() {
         console.error(error);
 
     }
+}
+
+
+const sortSelect = document.getElementById("sort");
+const measureStatus = document.getElementById("measureStatus");
+
+// Lengths are read in the browser, so they fill in shortly after the page loads
+const lengths = new Map();      // file key -> seconds, or null if unreadable
+const lengthLabels = new Map(); // path -> element showing that file's length
+let measureRun = 0;
+
+
+function fileUrl(file) {
+
+    const encodedPath = file.path
+        .split("/")
+        .map(encodeURIComponent)
+        .join("/");
+
+    return new URL(
+        encodedPath,
+        location.origin + "/"
+    ).href;
+
+}
+
+
+function lengthKey(file) {
+    return `${file.path}|${file.size}|${file.modified}`;
+}
+
+
+function formatSize(bytes) {
+
+    if (bytes < 1024) {
+        return `${bytes} B`;
+    }
+
+    if (bytes < 1024 * 1024) {
+        return `${(bytes / 1024).toFixed(1)} KB`;
+    }
+
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+
+}
+
+
+function formatLength(seconds) {
+
+    if (seconds === undefined) {
+        return "length: ...";
+    }
+
+    if (seconds === null) {
+        return "length: unknown";
+    }
+
+    if (seconds < 10) {
+        return `length: ${seconds.toFixed(2)} s`;
+    }
+
+    const total = Math.round(seconds);
+    const minutes = Math.floor(total / 60);
+    const remainder = String(total % 60).padStart(2, "0");
+
+    return `length: ${minutes}:${remainder}`;
+
+}
+
+
+function formatDate(modified) {
+    return new Date(modified * 1000).toLocaleString();
+}
+
+
+function compareFiles(a, b) {
+
+    const mode = sortSelect.value;
+
+    const byName = a.path.toLowerCase()
+        .localeCompare(b.path.toLowerCase());
+
+    switch (mode) {
+
+        case "name-desc":
+            return -byName;
+
+        case "size-desc":
+            return (b.size - a.size) || byName;
+
+        case "size-asc":
+            return (a.size - b.size) || byName;
+
+        case "date-desc":
+            return (b.modified - a.modified) || byName;
+
+        case "date-asc":
+            return (a.modified - b.modified) || byName;
+
+        case "length-desc":
+        case "length-asc": {
+
+            const lengthA = lengths.get(lengthKey(a));
+            const lengthB = lengths.get(lengthKey(b));
+
+            const knownA = typeof lengthA === "number";
+            const knownB = typeof lengthB === "number";
+
+            // Files with no readable length always go to the end
+            if (!knownA && !knownB) return byName;
+            if (!knownA) return 1;
+            if (!knownB) return -1;
+
+            const difference = mode === "length-desc"
+                ? lengthB - lengthA
+                : lengthA - lengthB;
+
+            return difference || byName;
+
+        }
+
+        default:
+            return byName;
+
+    }
+
+}
+
+
+function probeLength(file) {
+
+    return new Promise(resolve => {
+
+        const probe = new Audio();
+        probe.preload = "metadata";
+
+        let finished = false;
+        let timer = null;
+
+        const finish = seconds => {
+
+            if (finished) {
+                return;
+            }
+
+            finished = true;
+            clearTimeout(timer);
+
+            probe.removeAttribute("src");
+            probe.load();
+
+            resolve(seconds);
+
+        };
+
+        timer = setTimeout(() => finish(null), 10000);
+
+        probe.onloadedmetadata = () => {
+            finish(Number.isFinite(probe.duration) ? probe.duration : null);
+        };
+
+        probe.onerror = () => finish(null);
+
+        probe.src = fileUrl(file);
+
+    });
+
+}
+
+
+async function measureLengths() {
+
+    const run = ++measureRun;
+
+    const queue = audioFiles.filter(
+        file => !lengths.has(lengthKey(file))
+    );
+
+    if (queue.length === 0) {
+        measureStatus.textContent = "";
+        return;
+    }
+
+    let left = queue.length;
+
+    measureStatus.textContent = `Measuring lengths... ${left} left`;
+
+    async function worker() {
+
+        while (queue.length > 0) {
+
+            const file = queue.shift();
+            const seconds = await probeLength(file);
+
+            // A newer run (after a rename, delete or import) took over
+            if (run !== measureRun) {
+                return;
+            }
+
+            lengths.set(lengthKey(file), seconds);
+
+            const label = lengthLabels.get(file.path);
+
+            if (label) {
+                label.textContent = formatLength(seconds);
+            }
+
+            left--;
+            measureStatus.textContent = `Measuring lengths... ${left} left`;
+
+        }
+
+    }
+
+    await Promise.all([worker(), worker(), worker(), worker()]);
+
+    if (run !== measureRun) {
+        return;
+    }
+
+    measureStatus.textContent = "";
+
+    // Apply length sorting now that the lengths are known, unless that
+    // would interrupt something that's playing
+    const playing = Array.from(document.querySelectorAll("audio"))
+        .some(player => !player.paused);
+
+    if (sortSelect.value.startsWith("length") && !playing) {
+        renderFiles();
+    }
+
 }
 
 
@@ -302,10 +561,13 @@ function renderFiles() {
 
     });
 
+    filtered.sort(compareFiles);
+
     stats.textContent =
         `${filtered.length} of ${audioFiles.length} audio files`;
 
     container.innerHTML = "";
+    lengthLabels.clear();
 
     if (filtered.length === 0) {
 
@@ -317,15 +579,7 @@ function renderFiles() {
 
     filtered.forEach(file => {
 
-        const encodedPath = file.path
-            .split("/")
-            .map(encodeURIComponent)
-            .join("/");
-
-        const url = new URL(
-            encodedPath,
-            location.origin + "/"
-        ).href;
+        const url = fileUrl(file);
 
         const card = document.createElement("div");
         card.className = "file";
@@ -344,7 +598,20 @@ function renderFiles() {
         path.className = "path";
         path.textContent = file.path;
 
-        info.append(filename, path);
+        const meta = document.createElement("div");
+        meta.className = "meta";
+
+        const lengthLabel = document.createElement("span");
+        lengthLabel.textContent = formatLength(lengths.get(lengthKey(file)));
+        lengthLabels.set(file.path, lengthLabel);
+
+        meta.append(
+            `${formatSize(file.size)} · `,
+            lengthLabel,
+            ` · modified ${formatDate(file.modified)}`
+        );
+
+        info.append(filename, path, meta);
 
         const actions = document.createElement("div");
         actions.className = "actions";
@@ -586,6 +853,7 @@ document.getElementById("linkInput").addEventListener("keydown", event => {
 
 search.addEventListener("input", renderFiles);
 filter.addEventListener("change", renderFiles);
+sortSelect.addEventListener("change", renderFiles);
 
 
 // INITIAL LOAD
