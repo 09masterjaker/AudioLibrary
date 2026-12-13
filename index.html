@@ -1,0 +1,538 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Audio Library</title>
+
+<style>
+* {
+    box-sizing: border-box;
+}
+
+body {
+    background: #151515;
+    color: #eee;
+    font-family: Arial, sans-serif;
+    margin: 0;
+    padding: 35px;
+}
+
+.container {
+    max-width: 950px;
+    margin: auto;
+}
+
+h1 {
+    margin-bottom: 5px;
+}
+
+.subtitle {
+    color: #888;
+    margin-bottom: 25px;
+}
+
+.controls {
+    display: flex;
+    gap: 10px;
+    margin-bottom: 15px;
+}
+
+input, select {
+    background: #252525;
+    border: 1px solid #444;
+    color: white;
+    padding: 12px;
+    border-radius: 6px;
+    font-size: 14px;
+}
+
+input {
+    flex: 1;
+    min-width: 0;
+}
+
+select {
+    width: 130px;
+}
+
+.upload-area {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 20px;
+    padding: 15px;
+    background: #222;
+    border: 1px solid #333;
+    border-radius: 8px;
+}
+
+.upload-area input {
+    flex: 1;
+    min-width: 200px;
+}
+
+#uploadStatus {
+    color: #aaa;
+    font-size: 13px;
+    width: 100%;
+}
+
+.stats {
+    color: #888;
+    margin-bottom: 15px;
+    font-size: 13px;
+}
+
+.file {
+    background: #222;
+    border: 1px solid #333;
+    border-radius: 8px;
+    padding: 14px;
+    margin-bottom: 9px;
+}
+
+.file-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.file-info {
+    flex: 1;
+    min-width: 0;
+}
+
+.filename {
+    font-weight: bold;
+    overflow-wrap: anywhere;
+}
+
+.path {
+    color: #888;
+    font-size: 12px;
+    margin-top: 5px;
+    overflow-wrap: anywhere;
+}
+
+.actions {
+    display: flex;
+    gap: 7px;
+    flex-wrap: wrap;
+}
+
+button {
+    background: #4141bb;
+    color: white;
+    border: none;
+    border-radius: 5px;
+    padding: 9px 13px;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+button:hover {
+    background: #5555df;
+}
+
+button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.rename-button {
+    background: #444;
+}
+
+.rename-button:hover {
+    background: #666;
+}
+
+audio {
+    width: 100%;
+    height: 35px;
+    margin-top: 12px;
+}
+
+.empty {
+    color: #888;
+    padding: 30px;
+    text-align: center;
+}
+
+@media(max-width: 550px) {
+    body {
+        padding: 15px;
+    }
+
+    .controls {
+        flex-direction: column;
+    }
+
+    select {
+        width: 100%;
+    }
+
+    .file-top {
+        align-items: flex-start;
+        flex-direction: column;
+    }
+}
+</style>
+</head>
+
+<body>
+
+<div class="container">
+
+    <h1>Audio Library</h1>
+
+    <div class="subtitle">
+        Your locally hosted audio collection.
+    </div>
+
+    <div class="controls">
+
+        <input
+            id="search"
+            type="text"
+            placeholder="Search samples..."
+        >
+
+        <select id="filter">
+            <option value="all">All formats</option>
+            <option value=".wav">WAV</option>
+            <option value=".mp3">MP3</option>
+            <option value=".ogg">OGG</option>
+            <option value=".flac">FLAC</option>
+            <option value=".aiff">AIFF</option>
+            <option value=".aif">AIF</option>
+            <option value=".opus">OPUS</option>
+            <option value=".m4a">M4A</option>
+            <option value=".oga">OGA</option>
+            <option value=".mid">MID</option>
+            <option value=".midi">MIDI</option>
+        </select>
+
+    </div>
+
+    <div class="upload-area">
+
+        <input
+            id="linkInput"
+            type="text"
+            placeholder="Paste a direct audio link (https://...)"
+        >
+
+        <button id="importButton" onclick="importLinks()">
+            Import from Link
+        </button>
+
+        <span id="uploadStatus"></span>
+
+    </div>
+
+    <div class="stats" id="stats">
+        Loading library...
+    </div>
+
+    <div id="files"></div>
+
+</div>
+
+<script>
+
+let audioFiles = [];
+
+const search = document.getElementById("search");
+const filter = document.getElementById("filter");
+const container = document.getElementById("files");
+const stats = document.getElementById("stats");
+
+
+async function loadFiles() {
+
+    try {
+
+        const response = await fetch("/api/files");
+
+        if (!response.ok) {
+            throw new Error("Could not load files");
+        }
+
+        audioFiles = await response.json();
+
+        renderFiles();
+
+    } catch (error) {
+
+        stats.textContent = "Failed to load audio library.";
+        console.error(error);
+
+    }
+}
+
+
+function renderFiles() {
+
+    const query = search.value.toLowerCase();
+    const selectedType = filter.value;
+
+    const filtered = audioFiles.filter(file => {
+
+        const matchesSearch =
+            file.path.toLowerCase().includes(query);
+
+        const matchesType =
+            selectedType === "all" ||
+            file.type === selectedType;
+
+        return matchesSearch && matchesType;
+
+    });
+
+    stats.textContent =
+        `${filtered.length} of ${audioFiles.length} audio files`;
+
+    container.innerHTML = "";
+
+    if (filtered.length === 0) {
+
+        container.innerHTML =
+            '<div class="empty">No matching audio files.</div>';
+
+        return;
+    }
+
+    filtered.forEach(file => {
+
+        const encodedPath = file.path
+            .split("/")
+            .map(encodeURIComponent)
+            .join("/");
+
+        const url = new URL(
+            encodedPath,
+            location.origin + "/"
+        ).href;
+
+        const card = document.createElement("div");
+        card.className = "file";
+
+        const top = document.createElement("div");
+        top.className = "file-top";
+
+        const info = document.createElement("div");
+        info.className = "file-info";
+
+        const filename = document.createElement("div");
+        filename.className = "filename";
+        filename.textContent = file.name;
+
+        const path = document.createElement("div");
+        path.className = "path";
+        path.textContent = file.path;
+
+        info.append(filename, path);
+
+        const actions = document.createElement("div");
+        actions.className = "actions";
+
+        // COPY URL
+
+        const copyButton = document.createElement("button");
+        copyButton.textContent = "Copy URL";
+
+        copyButton.onclick = async () => {
+
+            try {
+
+                await navigator.clipboard.writeText(url);
+
+                copyButton.textContent = "Copied!";
+
+                setTimeout(() => {
+                    copyButton.textContent = "Copy URL";
+                }, 1500);
+
+            } catch {
+
+                window.prompt("Copy this URL:", url);
+
+            }
+
+        };
+
+        // RENAME
+
+        const renameButton = document.createElement("button");
+        renameButton.textContent = "Rename";
+        renameButton.className = "rename-button";
+
+        renameButton.onclick = () => renameFile(file);
+
+        actions.append(copyButton, renameButton);
+
+        top.append(info, actions);
+        card.append(top);
+
+        // AUDIO PLAYER
+
+        const player = document.createElement("audio");
+
+        player.controls = true;
+        player.preload = "none";
+        player.src = url;
+
+        card.append(player);
+        container.append(card);
+
+    });
+
+}
+
+
+// RENAME FILE
+
+async function renameFile(file) {
+
+    const newName = prompt(
+        "Enter the new sample name (the original extension is kept automatically):",
+        file.name
+    );
+
+    if (!newName || newName === file.name) {
+        return;
+    }
+
+    if (newName.trim() !== newName) {
+        alert("Remove spaces at the beginning or end of the filename.");
+        return;
+    }
+
+    try {
+
+        const response = await fetch("/api/rename", {
+
+            method: "POST",
+
+            headers: {
+                "Content-Type": "application/json"
+            },
+
+            body: JSON.stringify({
+                old: file.path,
+                new: newName
+            })
+
+        });
+
+        if (!response.ok) {
+            throw new Error(await response.text());
+        }
+
+        await loadFiles();
+
+    } catch (error) {
+
+        alert("Could not rename file:\n" + error.message);
+
+    }
+
+}
+
+
+// IMPORT FROM LINK
+
+async function importLinks() {
+
+    const input = document.getElementById("linkInput");
+    const button = document.getElementById("importButton");
+    const status = document.getElementById("uploadStatus");
+
+    // Several links can be pasted at once, separated by spaces or new lines
+    const links = input.value.split(/\s+/).filter(Boolean);
+
+    if (links.length === 0) {
+        status.textContent = "Paste an audio link first.";
+        return;
+    }
+
+    button.disabled = true;
+
+    let imported = 0;
+    const failedLinks = [];
+    let lastError = "";
+
+    for (const link of links) {
+
+        status.textContent =
+            `Importing ${imported + failedLinks.length + 1}/${links.length}...`;
+
+        try {
+
+            const response = await fetch("/api/import", {
+
+                method: "POST",
+
+                headers: {
+                    "Content-Type": "application/json"
+                },
+
+                body: JSON.stringify({ url: link })
+
+            });
+
+            if (!response.ok) {
+                throw new Error(await response.text());
+            }
+
+            imported++;
+
+        } catch (error) {
+
+            failedLinks.push(link);
+            lastError = error.message;
+            console.error("Import failed:", link, error);
+
+        }
+
+    }
+
+    // Keep only the failed links in the box so they can be retried
+    input.value = failedLinks.join("\n");
+
+    await loadFiles();
+
+    status.textContent = failedLinks.length === 0
+        ? `Imported ${imported} file(s).`
+        : `Imported ${imported} file(s). ${failedLinks.length} failed: ${lastError}`;
+
+    button.disabled = false;
+
+}
+
+
+// SEARCH AND FILTER
+
+document.getElementById("linkInput").addEventListener("keydown", event => {
+    if (event.key === "Enter") {
+        importLinks();
+    }
+});
+
+search.addEventListener("input", renderFiles);
+filter.addEventListener("change", renderFiles);
+
+
+// INITIAL LOAD
+
+loadFiles();
+
+</script>
+
+</body>
+</html>
