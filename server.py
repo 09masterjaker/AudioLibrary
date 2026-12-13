@@ -3,8 +3,10 @@ import json
 import posixpath
 import re
 import socket
+import threading
 import urllib.error
 import urllib.request
+import webbrowser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -188,6 +190,24 @@ def import_from_link(url):
     return destination.name
 
 
+def find_library_file(relative_text):
+    """Return the audio file inside the library for a relative path, or None."""
+    relative = Path(relative_text)
+    path = (ROOT / relative).resolve()
+
+    if (
+        relative.is_absolute()
+        or ".." in relative.parts
+        or path == ROOT
+        or ROOT not in path.parents
+        or not path.is_file()
+        or path.suffix.lower() not in AUDIO_TYPES
+    ):
+        return None
+
+    return path
+
+
 def apply_original_extension(typed_name, original_suffix):
     """Keep the typed name, but always end up with the original extension."""
     typed_suffix = Path(typed_name).suffix.lower()
@@ -271,7 +291,7 @@ class AudioHandler(SimpleHTTPRequestHandler):
     def do_POST(self):
         route = urlsplit(self.path)
 
-        if route.path not in ("/api/import", "/api/rename"):
+        if route.path not in ("/api/import", "/api/rename", "/api/delete"):
             self.send_error(404)
             return
 
@@ -283,6 +303,10 @@ class AudioHandler(SimpleHTTPRequestHandler):
 
         if route.path == "/api/import":
             self.handle_import()
+            return
+
+        if route.path == "/api/delete":
+            self.handle_delete()
             return
 
         self.handle_rename()
@@ -336,8 +360,7 @@ class AudioHandler(SimpleHTTPRequestHandler):
                 self.send_error(400, "Invalid request size")
                 return
 
-            old_relative = Path(data["old"])
-            old_path = (ROOT / old_relative).resolve()
+            old_path = find_library_file(data["old"])
             new_name = data["new"]
 
             if (
@@ -350,14 +373,7 @@ class AudioHandler(SimpleHTTPRequestHandler):
                 self.send_error(400, "Invalid filename")
                 return
 
-            if (
-                old_relative.is_absolute()
-                or ".." in old_relative.parts
-                or old_path == ROOT
-                or ROOT not in old_path.parents
-                or not old_path.is_file()
-                or old_path.suffix.lower() not in AUDIO_TYPES
-            ):
+            if old_path is None:
                 self.send_error(400, "Invalid source file")
                 return
 
@@ -386,22 +402,67 @@ class AudioHandler(SimpleHTTPRequestHandler):
         except OSError:
             self.send_error(500, "Could not rename file")
 
+    def handle_delete(self):
+        try:
+            data = self.read_json()
+
+            if data is None:
+                self.send_error(400, "Invalid request size")
+                return
+
+            path = find_library_file(data["path"])
+
+            if path is None:
+                self.send_error(400, "Invalid file")
+                return
+
+            path.unlink()
+
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        except (KeyError, ValueError, TypeError):
+            self.send_error(400, "Invalid request")
+        except OSError:
+            self.send_error(500, "Could not delete file")
+
     def do_OPTIONS(self):
         self.send_response(204)
         self.end_headers()
 
 
+def open_library():
+    """Open the library in the default browser: a new tab in the existing
+    window, or a new window if the browser isn't open."""
+    try:
+        opened = webbrowser.open("http://localhost:8000")
+    except Exception:
+        opened = False
+
+    if not opened:
+        print("Could not open a browser automatically. Open the link above yourself.")
+
+
 if __name__ == "__main__":
-    server = ThreadingHTTPServer(
-        ("127.0.0.1", 8000),
-        AudioHandler
-    )
+    try:
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 8000),
+            AudioHandler
+        )
+    except OSError:
+        print("Port 8000 is already in use. The server may already be running.")
+        open_library()
+        raise SystemExit(1)
 
     print("=" * 40)
     print("       AUDIO SERVER RUNNING")
     print("=" * 40)
     print("Library: http://localhost:8000")
     print("Press CTRL+C to stop.")
+
+    # Open in a thread so a slow browser launch never delays the server
+    threading.Thread(target=open_library, daemon=True).start()
 
     try:
         server.serve_forever()
