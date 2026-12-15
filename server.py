@@ -3,12 +3,14 @@ import json
 import posixpath
 import re
 import socket
+import tempfile
 import threading
 import urllib.error
 import urllib.request
 import webbrowser
+import zipfile
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parent
@@ -44,6 +46,8 @@ MIME_TO_EXT = {
 
 MAX_UPLOAD_SIZE = 100 * 1024 * 1024
 IMPORT_TIMEOUT = 20
+MAX_ZIP_SIZE = 500 * 1024 * 1024
+MAX_ZIP_AUDIO_TOTAL = 2 * 1024 * 1024 * 1024
 
 # Only the library page itself may send import/rename requests
 ALLOWED_ORIGINS = {"http://localhost:8000", "http://127.0.0.1:8000"}
@@ -88,8 +92,8 @@ def clean_filename(name):
     return name.strip().strip(".")
 
 
-def unique_destination(name):
-    destination = ROOT / name
+def unique_destination(name, directory=ROOT):
+    destination = directory / name
 
     if not destination.exists():
         return destination
@@ -99,7 +103,7 @@ def unique_destination(name):
     counter = 2
 
     while True:
-        destination = ROOT / f"{stem} ({counter}){suffix}"
+        destination = directory / f"{stem} ({counter}){suffix}"
 
         if not destination.exists():
             return destination
@@ -156,38 +160,144 @@ def import_from_link(url):
         if declared and declared.isdigit() and int(declared) > MAX_UPLOAD_SIZE:
             raise ImportFailed(413, "File must be smaller than 100 MB")
 
-        destination = unique_destination(name)
-        partial = destination.with_name(destination.name + ".part")
-        total = 0
-
-        try:
-            with partial.open("wb") as output:
-                while True:
-                    chunk = response.read(64 * 1024)
-
-                    if not chunk:
-                        break
-
-                    total += len(chunk)
-
-                    if total > MAX_UPLOAD_SIZE:
-                        raise ImportFailed(413, "File must be smaller than 100 MB")
-
-                    output.write(chunk)
-
-            if total == 0:
-                raise ImportFailed(415, "That link returned an empty file")
-
-            partial.rename(destination)
-
-        except ImportFailed:
-            partial.unlink(missing_ok=True)
-            raise
-        except (OSError, TimeoutError):
-            partial.unlink(missing_ok=True)
-            raise ImportFailed(500, "Download failed")
+        destination = store_audio(ROOT, name, response)
 
     return destination.name
+
+
+class BodyReader:
+    """Reads exactly `length` bytes of a request body, in chunks."""
+
+    def __init__(self, stream, length):
+        self.stream = stream
+        self.remaining = length
+
+    def read(self, size=-1):
+        if self.remaining <= 0:
+            return b""
+
+        if size < 0 or size > self.remaining:
+            size = self.remaining
+
+        chunk = self.stream.read(size)
+
+        if not chunk:
+            raise OSError("Incomplete upload")
+
+        self.remaining -= len(chunk)
+        return chunk
+
+
+def store_audio(directory, name, source, limit=MAX_UPLOAD_SIZE):
+    """Stream `source` into `directory` under `name` (renamed if taken)."""
+    destination = unique_destination(name, directory)
+    partial = destination.with_name(destination.name + ".part")
+    total = 0
+
+    try:
+        with partial.open("wb") as output:
+            while True:
+                chunk = source.read(64 * 1024)
+
+                if not chunk:
+                    break
+
+                total += len(chunk)
+
+                if total > limit:
+                    raise ImportFailed(413, "File must be smaller than 100 MB")
+
+                output.write(chunk)
+
+        if total == 0:
+            raise ImportFailed(415, "That file is empty")
+
+        partial.rename(destination)
+
+    except ImportFailed:
+        partial.unlink(missing_ok=True)
+        raise
+    except (OSError, TimeoutError):
+        partial.unlink(missing_ok=True)
+        raise ImportFailed(500, "Could not save the file")
+
+    return destination
+
+
+def make_unique_folder(raw_name):
+    """Create a new subfolder in the library named after the import."""
+    name = clean_filename(raw_name) or "Imported audio"
+    folder = ROOT / name
+    counter = 2
+
+    while folder.exists():
+        folder = ROOT / f"{name} ({counter})"
+        counter += 1
+
+    folder.mkdir()
+    return folder
+
+
+def import_zip(archive_file, zip_name):
+    """Save every audio file in the zip into a new subfolder named after it.
+    Non-audio files are ignored and inner folders are flattened.
+    Returns (folder name, number imported, number skipped)."""
+    try:
+        archive = zipfile.ZipFile(archive_file)
+    except zipfile.BadZipFile:
+        raise ImportFailed(400, "That file isn't a valid .zip")
+
+    with archive:
+        entries = []
+
+        for info in archive.infolist():
+            if info.is_dir():
+                continue
+
+            entry_name = posixpath.basename(info.filename.replace("\\", "/"))
+
+            if not entry_name or entry_name.startswith("._"):
+                continue
+
+            if Path(entry_name).suffix.lower() not in AUDIO_TYPES:
+                continue
+
+            entries.append((info, clean_filename(entry_name)))
+
+        if not entries:
+            raise ImportFailed(415, "No audio files found in that .zip")
+
+        if sum(info.file_size for info, _ in entries) > MAX_ZIP_AUDIO_TOTAL:
+            raise ImportFailed(413, "That .zip contains too much audio")
+
+        folder = make_unique_folder(Path(zip_name).stem)
+        imported = 0
+        skipped = 0
+
+        for info, name in entries:
+            if Path(name).suffix.lower() not in AUDIO_TYPES:
+                skipped += 1
+                continue
+
+            try:
+                with archive.open(info) as member:
+                    store_audio(folder, name, member)
+
+                imported += 1
+
+            except Exception:
+                # Unreadable, encrypted, empty or too large: skip this one
+                skipped += 1
+
+        if imported == 0:
+            try:
+                folder.rmdir()
+            except OSError:
+                pass
+
+            raise ImportFailed(415, "No audio files could be read from that .zip")
+
+    return folder.name, imported, skipped
 
 
 def find_library_file(relative_text):
@@ -294,7 +404,10 @@ class AudioHandler(SimpleHTTPRequestHandler):
     def do_POST(self):
         route = urlsplit(self.path)
 
-        if route.path not in ("/api/import", "/api/rename", "/api/delete"):
+        if route.path not in (
+            "/api/import", "/api/rename", "/api/delete",
+            "/api/import-zip", "/api/folder-create", "/api/folder-upload"
+        ):
             self.send_error(404)
             return
 
@@ -310,6 +423,18 @@ class AudioHandler(SimpleHTTPRequestHandler):
 
         if route.path == "/api/delete":
             self.handle_delete()
+            return
+
+        if route.path == "/api/import-zip":
+            self.handle_import_zip(parse_qs(route.query))
+            return
+
+        if route.path == "/api/folder-create":
+            self.handle_folder_create()
+            return
+
+        if route.path == "/api/folder-upload":
+            self.handle_folder_upload(parse_qs(route.query))
             return
 
         self.handle_rename()
@@ -404,6 +529,124 @@ class AudioHandler(SimpleHTTPRequestHandler):
             self.send_error(400, "Invalid request")
         except OSError:
             self.send_error(500, "Could not rename file")
+
+    def send_json(self, code, payload):
+        body = json.dumps(payload).encode("utf-8")
+
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def body_reader(self, limit):
+        """Reader for the raw request body, after checking its declared size."""
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            raise ImportFailed(400, "Invalid request size")
+
+        if length <= 0:
+            raise ImportFailed(400, "Nothing was uploaded")
+
+        if length > limit:
+            raise ImportFailed(
+                413, f"Upload is too large (limit {limit // (1024 * 1024)} MB)"
+            )
+
+        return BodyReader(self.rfile, length)
+
+    def handle_import_zip(self, query):
+        zip_name = Path(query.get("name", [""])[0]).name
+
+        if not zip_name:
+            self.send_error(400, "Missing zip name")
+            return
+
+        try:
+            reader = self.body_reader(MAX_ZIP_SIZE)
+
+            # Spool to disk so a big zip never has to fit in memory
+            with tempfile.TemporaryFile(dir=ROOT) as temp:
+                while True:
+                    chunk = reader.read(64 * 1024)
+
+                    if not chunk:
+                        break
+
+                    temp.write(chunk)
+
+                folder, imported, skipped = import_zip(temp, zip_name)
+
+        except ImportFailed as error:
+            self.send_error(error.code, error.message)
+            return
+        except OSError:
+            self.send_error(500, "Could not import the zip")
+            return
+
+        self.send_json(201, {
+            "folder": folder,
+            "imported": imported,
+            "skipped": skipped
+        })
+
+    def handle_folder_create(self):
+        try:
+            data = self.read_json()
+
+            if data is None:
+                self.send_error(400, "Invalid request size")
+                return
+
+            name = data["name"]
+
+            if not isinstance(name, str):
+                raise TypeError("name")
+
+        except (KeyError, ValueError, TypeError):
+            self.send_error(400, "Invalid request")
+            return
+
+        try:
+            folder = make_unique_folder(name)
+        except OSError:
+            self.send_error(500, "Could not create the folder")
+            return
+
+        self.send_json(201, {"folder": folder.name})
+
+    def handle_folder_upload(self, query):
+        folder_name = query.get("folder", [""])[0]
+        filename = clean_filename(Path(query.get("name", [""])[0]).name)
+
+        folder = ROOT / folder_name
+
+        if (
+            not folder_name
+            or folder_name in {".", ".."}
+            or Path(folder_name).name != folder_name
+            or not folder.is_dir()
+        ):
+            self.send_error(400, "Invalid folder")
+            return
+
+        if (
+            not filename
+            or filename.startswith("._")
+            or Path(filename).suffix.lower() not in AUDIO_TYPES
+        ):
+            self.send_error(400, "Unsupported audio format")
+            return
+
+        try:
+            reader = self.body_reader(MAX_UPLOAD_SIZE)
+            saved = store_audio(folder, filename, reader)
+        except ImportFailed as error:
+            self.send_error(error.code, error.message)
+            return
+
+        self.send_json(201, {"name": saved.name})
 
     def handle_delete(self):
         try:
