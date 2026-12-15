@@ -173,6 +173,62 @@ button:disabled {
     background: #b33a3a;
 }
 
+input[type="checkbox"] {
+    flex: none;
+    width: 18px;
+    height: 18px;
+    min-width: 0;
+    padding: 0;
+    accent-color: #5555df;
+    cursor: pointer;
+}
+
+.file.selected {
+    border-color: #5555df;
+    background: #26263a;
+}
+
+.selection-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 12px;
+    padding: 10px 14px;
+    background: #222;
+    border: 1px solid #333;
+    border-radius: 8px;
+    font-size: 13px;
+    color: #ccc;
+}
+
+.select-all {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+}
+
+#selectionCount {
+    color: #aaa;
+}
+
+.selection-actions {
+    display: flex;
+    gap: 7px;
+    flex-wrap: wrap;
+    margin-left: auto;
+}
+
+#selectionStatus {
+    flex-basis: 100%;
+    color: #aaa;
+}
+
+#selectionStatus:empty {
+    display: none;
+}
+
 audio {
     width: 100%;
     height: 35px;
@@ -285,6 +341,33 @@ audio {
 
     <div class="stats" id="measureStatus"></div>
 
+    <div class="selection-bar" id="selectionBar">
+
+        <label class="select-all">
+            <input type="checkbox" id="selectAll">
+            Select all shown
+        </label>
+
+        <span id="selectionCount">0 selected</span>
+
+        <div class="selection-actions">
+
+            <button id="copySelected" disabled>Copy all</button>
+
+            <button id="deleteSelected" class="delete-button" disabled>
+                Delete selected
+            </button>
+
+            <button id="clearSelection" class="rename-button" disabled>
+                Clear
+            </button>
+
+        </div>
+
+        <span id="selectionStatus"></span>
+
+    </div>
+
     <div id="files"></div>
 
 </div>
@@ -298,6 +381,21 @@ const filter = document.getElementById("filter");
 const container = document.getElementById("files");
 const stats = document.getElementById("stats");
 
+// Selection: paths of the files the user has ticked
+const selected = new Set();
+const selectionEls = new Map(); // path -> { box, card } for the cards on screen
+let shownPaths = [];            // paths currently displayed, in order
+let lastClickedPath = null;
+let selectionBusy = false;
+let selectionStatusTimer = null;
+
+const selectAllBox = document.getElementById("selectAll");
+const selectionCount = document.getElementById("selectionCount");
+const selectionStatus = document.getElementById("selectionStatus");
+const copySelectedButton = document.getElementById("copySelected");
+const deleteSelectedButton = document.getElementById("deleteSelected");
+const clearSelectionButton = document.getElementById("clearSelection");
+
 
 async function loadFiles() {
 
@@ -310,6 +408,15 @@ async function loadFiles() {
         }
 
         audioFiles = await response.json();
+
+        // Forget selected files that no longer exist (deleted or renamed)
+        const existing = new Set(audioFiles.map(file => file.path));
+
+        for (const path of Array.from(selected)) {
+            if (!existing.has(path)) {
+                selected.delete(path);
+            }
+        }
 
         renderFiles();
         measureLengths();
@@ -574,16 +681,21 @@ function renderFiles() {
 
     filtered.sort(compareFiles);
 
+    shownPaths = filtered.map(file => file.path);
+
     stats.textContent =
         `${filtered.length} of ${audioFiles.length} audio files`;
 
     container.innerHTML = "";
     lengthLabels.clear();
+    selectionEls.clear();
 
     if (filtered.length === 0) {
 
         container.innerHTML =
             '<div class="empty">No matching audio files.</div>';
+
+        updateSelectionUI();
 
         return;
     }
@@ -670,7 +782,24 @@ function renderFiles() {
 
         actions.append(copyButton, renameButton, deleteButton);
 
-        top.append(info, actions);
+        // SELECT
+
+        const selectBox = document.createElement("input");
+        selectBox.type = "checkbox";
+        selectBox.className = "select-box";
+        selectBox.title = "Select (Shift+click to select a range)";
+        selectBox.checked = selected.has(file.path);
+
+        if (selectBox.checked) {
+            card.classList.add("selected");
+        }
+
+        selectBox.onclick = event =>
+            toggleSelection(file.path, selectBox.checked, event.shiftKey);
+
+        selectionEls.set(file.path, { box: selectBox, card });
+
+        top.append(selectBox, info, actions);
         card.append(top);
 
         // AUDIO PLAYER
@@ -685,6 +814,252 @@ function renderFiles() {
         container.append(card);
 
     });
+
+    updateSelectionUI();
+
+}
+
+
+// SELECTION
+
+function toggleSelection(path, checked, shift) {
+
+    const from = shift ? shownPaths.indexOf(lastClickedPath) : -1;
+    const to = shownPaths.indexOf(path);
+
+    if (from !== -1 && to !== -1) {
+
+        // Shift+click selects (or clears) the whole range in between
+        const start = Math.min(from, to);
+        const end = Math.max(from, to);
+
+        for (let i = start; i <= end; i++) {
+
+            if (checked) {
+                selected.add(shownPaths[i]);
+            } else {
+                selected.delete(shownPaths[i]);
+            }
+
+        }
+
+    } else if (checked) {
+
+        selected.add(path);
+
+    } else {
+
+        selected.delete(path);
+
+    }
+
+    lastClickedPath = path;
+
+    refreshSelection();
+
+}
+
+
+function refreshSelection() {
+
+    for (const [path, { box, card }] of selectionEls) {
+
+        const isSelected = selected.has(path);
+
+        box.checked = isSelected;
+        card.classList.toggle("selected", isSelected);
+
+    }
+
+    updateSelectionUI();
+
+}
+
+
+function updateSelectionUI() {
+
+    const shownSelected =
+        shownPaths.filter(path => selected.has(path)).length;
+
+    const hidden = selected.size - shownSelected;
+
+    selectAllBox.disabled = shownPaths.length === 0;
+    selectAllBox.checked =
+        shownPaths.length > 0 && shownSelected === shownPaths.length;
+    selectAllBox.indeterminate =
+        shownSelected > 0 && shownSelected < shownPaths.length;
+
+    selectionCount.textContent = `${selected.size} selected` +
+        (hidden > 0 ? ` (${hidden} hidden by search/filter)` : "");
+
+    const none = selectionBusy || selected.size === 0;
+
+    copySelectedButton.disabled = none;
+    deleteSelectedButton.disabled = none;
+    clearSelectionButton.disabled = none;
+
+}
+
+
+function setSelectionStatus(message) {
+
+    selectionStatus.textContent = message;
+
+    clearTimeout(selectionStatusTimer);
+
+    if (message) {
+        selectionStatusTimer = setTimeout(() => {
+            selectionStatus.textContent = "";
+        }, 5000);
+    }
+
+}
+
+
+// Selected files, in the order they're currently sorted
+function selectedFiles() {
+
+    return audioFiles
+        .filter(file => selected.has(file.path))
+        .sort(compareFiles);
+
+}
+
+
+async function copyText(text) {
+
+    try {
+
+        await navigator.clipboard.writeText(text);
+        return true;
+
+    } catch {
+
+        try {
+
+            const area = document.createElement("textarea");
+            area.value = text;
+            area.style.position = "fixed";
+            area.style.opacity = "0";
+
+            document.body.append(area);
+            area.select();
+
+            const copied = document.execCommand("copy");
+            area.remove();
+
+            return copied;
+
+        } catch {
+
+            return false;
+
+        }
+
+    }
+
+}
+
+
+async function copySelected() {
+
+    const files = selectedFiles();
+
+    if (files.length === 0) {
+        return;
+    }
+
+    // One link per line
+    const text = files.map(fileUrl).join("\n");
+
+    const copied = await copyText(text);
+
+    setSelectionStatus(
+        copied
+            ? `Copied ${files.length} link(s) to the clipboard.`
+            : "Could not copy to the clipboard."
+    );
+
+}
+
+
+async function deleteSelected() {
+
+    const files = selectedFiles();
+
+    if (files.length === 0 || selectionBusy) {
+        return;
+    }
+
+    const hidden = files.filter(
+        file => !shownPaths.includes(file.path)
+    ).length;
+
+    const confirmed = confirm(
+        `Permanently delete ${files.length} file(s)?\n\n` +
+        (hidden > 0
+            ? `${hidden} of them are hidden by your current search/filter.\n\n`
+            : "") +
+        "Any links to these files will stop working. This cannot be undone."
+    );
+
+    if (!confirmed) {
+        return;
+    }
+
+    selectionBusy = true;
+    updateSelectionUI();
+
+    let deleted = 0;
+    const failures = [];
+
+    for (const file of files) {
+
+        setSelectionStatus(
+            `Deleting ${deleted + failures.length + 1}/${files.length}...`
+        );
+
+        try {
+
+            const response = await fetch("/api/delete", {
+
+                method: "POST",
+
+                headers: {
+                    "Content-Type": "application/json"
+                },
+
+                body: JSON.stringify({
+                    path: file.path
+                })
+
+            });
+
+            if (!response.ok) {
+                throw new Error(await response.text());
+            }
+
+            selected.delete(file.path);
+            deleted++;
+
+        } catch (error) {
+
+            failures.push(`${file.name}: ${error.message}`);
+
+        }
+
+    }
+
+    await loadFiles();
+
+    selectionBusy = false;
+    updateSelectionUI();
+
+    setSelectionStatus(
+        failures.length === 0
+            ? `Deleted ${deleted} file(s).`
+            : `Deleted ${deleted} file(s). ${failures.length} failed: ${failures[0]}`
+    );
 
 }
 
@@ -1050,6 +1425,32 @@ document.getElementById("folderInput").addEventListener("change", importFolder);
 search.addEventListener("input", renderFiles);
 filter.addEventListener("change", renderFiles);
 sortSelect.addEventListener("change", renderFiles);
+
+selectAllBox.addEventListener("change", () => {
+
+    for (const path of shownPaths) {
+
+        if (selectAllBox.checked) {
+            selected.add(path);
+        } else {
+            selected.delete(path);
+        }
+
+    }
+
+    lastClickedPath = null;
+    refreshSelection();
+
+});
+
+copySelectedButton.addEventListener("click", copySelected);
+deleteSelectedButton.addEventListener("click", deleteSelected);
+
+clearSelectionButton.addEventListener("click", () => {
+    selected.clear();
+    lastClickedPath = null;
+    refreshSelection();
+});
 
 
 // INITIAL LOAD
