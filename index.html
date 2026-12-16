@@ -229,6 +229,91 @@ input[type="checkbox"] {
     display: none;
 }
 
+.search-all {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: #ccc;
+    font-size: 13px;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.folder-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 12px;
+}
+
+.breadcrumbs {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    font-size: 15px;
+    min-width: 0;
+}
+
+.crumb {
+    background: none;
+    border: none;
+    padding: 4px 6px;
+    color: #8f8fff;
+    font-size: 15px;
+    border-radius: 4px;
+}
+
+.crumb:hover {
+    background: #2a2a3a;
+}
+
+.crumb.current {
+    color: #eee;
+    font-weight: bold;
+    padding: 4px 6px;
+}
+
+.crumb-separator {
+    color: #666;
+}
+
+.folder {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    background: #222;
+    border: 1px solid #333;
+    border-radius: 8px;
+    padding: 12px 14px;
+    margin-bottom: 9px;
+}
+
+.folder:hover {
+    border-color: #555;
+}
+
+.folder-main {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+    cursor: pointer;
+}
+
+.folder-icon {
+    font-size: 24px;
+}
+
+.folder-text {
+    min-width: 0;
+}
+
 audio {
     width: 100%;
     height: 35px;
@@ -279,6 +364,11 @@ audio {
             type="text"
             placeholder="Search samples..."
         >
+
+        <label class="search-all">
+            <input type="checkbox" id="searchAll">
+            Search all folders
+        </label>
 
         <select id="filter">
             <option value="all">All formats</option>
@@ -341,6 +431,14 @@ audio {
 
     <div class="stats" id="measureStatus"></div>
 
+    <div class="folder-bar">
+
+        <div class="breadcrumbs" id="breadcrumbs"></div>
+
+        <button id="newFolderButton" class="rename-button">New folder</button>
+
+    </div>
+
     <div class="selection-bar" id="selectionBar">
 
         <label class="select-all">
@@ -375,11 +473,17 @@ audio {
 <script>
 
 let audioFiles = [];
+let folders = [];          // every folder, e.g. "Pack" and "Pack/Drums"
+let folderSet = new Set();
+let currentFolder = "";    // "" is the top level
 
 const search = document.getElementById("search");
 const filter = document.getElementById("filter");
 const container = document.getElementById("files");
 const stats = document.getElementById("stats");
+const breadcrumbs = document.getElementById("breadcrumbs");
+const searchAllBox = document.getElementById("searchAll");
+const newFolderButton = document.getElementById("newFolderButton");
 
 // Selection: paths of the files the user has ticked
 const selected = new Set();
@@ -401,13 +505,18 @@ async function loadFiles() {
 
     try {
 
-        const response = await fetch("/api/files");
+        const [filesResponse, foldersResponse] = await Promise.all([
+            fetch("/api/files"),
+            fetch("/api/folders")
+        ]);
 
-        if (!response.ok) {
+        if (!filesResponse.ok || !foldersResponse.ok) {
             throw new Error("Could not load files");
         }
 
-        audioFiles = await response.json();
+        audioFiles = await filesResponse.json();
+        folders = await foldersResponse.json();
+        folderSet = new Set(folders);
 
         // Forget selected files that no longer exist (deleted or renamed)
         const existing = new Set(audioFiles.map(file => file.path));
@@ -418,6 +527,7 @@ async function loadFiles() {
             }
         }
 
+        syncFolderFromHash();
         renderFiles();
         measureLengths();
 
@@ -601,9 +711,12 @@ async function measureLengths() {
 
     const run = ++measureRun;
 
-    const queue = audioFiles.filter(
-        file => !lengths.has(lengthKey(file))
-    );
+    const queue = audioFiles
+        .filter(file => !lengths.has(lengthKey(file)))
+        .sort((a, b) =>
+            (parentOf(b.path) === currentFolder) -
+            (parentOf(a.path) === currentFolder)
+        );
 
     if (queue.length === 0) {
         measureStatus.textContent = "";
@@ -666,10 +779,20 @@ function renderFiles() {
     const query = search.value.toLowerCase();
     const selectedType = filter.value;
 
-    const filtered = audioFiles.filter(file => {
+    // With "Search all folders" ticked, a search looks through everything
+    const searching = query !== "" && searchAllBox.checked;
 
-        const matchesSearch =
-            file.path.toLowerCase().includes(query);
+    renderBreadcrumbs();
+
+    const inView = audioFiles.filter(file =>
+        searching || parentOf(file.path) === currentFolder
+    );
+
+    const filtered = inView.filter(file => {
+
+        const matchesSearch = (searching ? file.path : file.name)
+            .toLowerCase()
+            .includes(query);
 
         const matchesType =
             selectedType === "all" ||
@@ -681,24 +804,35 @@ function renderFiles() {
 
     filtered.sort(compareFiles);
 
+    const shownFolders = folders
+        .filter(path => searching || parentOf(path) === currentFolder)
+        .filter(path => baseName(path).toLowerCase().includes(query))
+        .sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+
     shownPaths = filtered.map(file => file.path);
 
     stats.textContent =
-        `${filtered.length} of ${audioFiles.length} audio files`;
+        `${filtered.length} of ${inView.length} audio files` +
+        (shownFolders.length > 0 ? ` · ${shownFolders.length} folder(s)` : "");
 
     container.innerHTML = "";
     lengthLabels.clear();
     selectionEls.clear();
 
-    if (filtered.length === 0) {
+    if (filtered.length === 0 && shownFolders.length === 0) {
 
-        container.innerHTML =
-            '<div class="empty">No matching audio files.</div>';
+        container.innerHTML = (inView.length === 0 && query === "")
+            ? '<div class="empty">This folder is empty.</div>'
+            : '<div class="empty">No matching items.</div>';
 
         updateSelectionUI();
 
         return;
     }
+
+    shownFolders.forEach(folderPath => {
+        container.append(buildFolderCard(folderPath, searching));
+    });
 
     filtered.forEach(file => {
 
@@ -820,6 +954,326 @@ function renderFiles() {
 }
 
 
+// FOLDERS
+
+function parentOf(path) {
+
+    const index = path.lastIndexOf("/");
+
+    return index === -1 ? "" : path.slice(0, index);
+
+}
+
+
+function baseName(path) {
+    return path.slice(path.lastIndexOf("/") + 1);
+}
+
+
+function folderHash(path) {
+
+    return "#/" + path
+        .split("/")
+        .filter(Boolean)
+        .map(encodeURIComponent)
+        .join("/");
+
+}
+
+
+function folderFromHash() {
+
+    try {
+
+        return decodeURIComponent(location.hash.replace(/^#\/?/, ""))
+            .replace(/\/+$/, "");
+
+    } catch {
+
+        return "";
+
+    }
+
+}
+
+
+// Read the folder from the address bar. If it no longer exists (deleted or
+// renamed), fall back to the nearest folder above it that does.
+function syncFolderFromHash() {
+
+    let folder = folderFromHash();
+
+    while (folder !== "" && !folderSet.has(folder)) {
+        folder = parentOf(folder);
+    }
+
+    currentFolder = folder;
+
+    if (folderFromHash() !== folder) {
+        history.replaceState(null, "", folderHash(folder));
+    }
+
+}
+
+
+function openFolder(path) {
+    location.hash = folderHash(path);
+}
+
+
+function renderBreadcrumbs() {
+
+    breadcrumbs.innerHTML = "";
+
+    const makeCrumb = (label, path, isCurrent) => {
+
+        if (isCurrent) {
+
+            const current = document.createElement("span");
+            current.className = "crumb current";
+            current.textContent = label;
+
+            return current;
+
+        }
+
+        const link = document.createElement("button");
+        link.className = "crumb";
+        link.textContent = label;
+        link.onclick = () => openFolder(path);
+
+        return link;
+
+    };
+
+    const parts = currentFolder === "" ? [] : currentFolder.split("/");
+
+    breadcrumbs.append(makeCrumb("Home", "", parts.length === 0));
+
+    let path = "";
+
+    parts.forEach((part, index) => {
+
+        path = path === "" ? part : `${path}/${part}`;
+
+        const separator = document.createElement("span");
+        separator.className = "crumb-separator";
+        separator.textContent = "/";
+
+        breadcrumbs.append(
+            separator,
+            makeCrumb(part, path, index === parts.length - 1)
+        );
+
+    });
+
+}
+
+
+function buildFolderCard(folderPath, showLocation) {
+
+    const card = document.createElement("div");
+    card.className = "folder";
+
+    const main = document.createElement("div");
+    main.className = "folder-main";
+    main.tabIndex = 0;
+    main.setAttribute("role", "button");
+    main.title = `Open ${baseName(folderPath)}`;
+
+    main.onclick = () => openFolder(folderPath);
+
+    main.onkeydown = event => {
+
+        if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            openFolder(folderPath);
+        }
+
+    };
+
+    const icon = document.createElement("span");
+    icon.className = "folder-icon";
+    icon.textContent = "\u{1F4C1}";
+
+    const sounds = audioFiles.filter(
+        file => file.path.startsWith(folderPath + "/")
+    ).length;
+
+    const subfolders = folders.filter(
+        path => path.startsWith(folderPath + "/")
+    ).length;
+
+    const name = document.createElement("div");
+    name.className = "filename";
+    name.textContent = baseName(folderPath);
+
+    const details = document.createElement("div");
+    details.className = "meta";
+
+    details.textContent = `${sounds} sound(s)` +
+        (subfolders > 0 ? `, ${subfolders} subfolder(s)` : "") +
+        (showLocation && parentOf(folderPath) !== ""
+            ? ` · in ${parentOf(folderPath)}`
+            : "");
+
+    const text = document.createElement("div");
+    text.className = "folder-text";
+    text.append(name, details);
+
+    main.append(icon, text);
+
+    const actions = document.createElement("div");
+    actions.className = "actions";
+
+    const renameButton = document.createElement("button");
+    renameButton.textContent = "Rename";
+    renameButton.className = "rename-button";
+    renameButton.onclick = () => renameFolder(folderPath);
+
+    const deleteButton = document.createElement("button");
+    deleteButton.textContent = "Delete";
+    deleteButton.className = "delete-button";
+    deleteButton.onclick = () => deleteFolder(folderPath);
+
+    actions.append(renameButton, deleteButton);
+
+    card.append(main, actions);
+
+    return card;
+
+}
+
+
+async function postJson(url, body) {
+
+    const response = await fetch(url, {
+
+        method: "POST",
+
+        headers: {
+            "Content-Type": "application/json"
+        },
+
+        body: JSON.stringify(body)
+
+    });
+
+    if (!response.ok) {
+        throw new Error(await response.text());
+    }
+
+    return response;
+
+}
+
+
+async function newFolder() {
+
+    const where = currentFolder === "" ? "Home" : currentFolder;
+
+    const name = prompt(`New folder name (inside ${where}):`);
+
+    if (name === null || name.trim() === "") {
+        return;
+    }
+
+    try {
+
+        await postJson("/api/folder-make", {
+            parent: currentFolder,
+            name: name.trim()
+        });
+
+        await loadFiles();
+
+    } catch (error) {
+
+        alert("Could not create folder:\n" + error.message);
+
+    }
+
+}
+
+
+async function renameFolder(path) {
+
+    const oldName = baseName(path);
+
+    const typed = prompt("Enter the new folder name:", oldName);
+
+    if (typed === null || typed.trim() === "" || typed.trim() === oldName) {
+        return;
+    }
+
+    const newName = typed.trim();
+    const newPath = parentOf(path) === "" ? newName : `${parentOf(path)}/${newName}`;
+
+    try {
+
+        await postJson("/api/folder-rename", { path, name: newName });
+
+        // Stay where you are if you were inside the renamed folder
+        if (currentFolder === path || currentFolder.startsWith(path + "/")) {
+            history.replaceState(
+                null,
+                "",
+                folderHash(newPath + currentFolder.slice(path.length))
+            );
+        }
+
+        await loadFiles();
+
+    } catch (error) {
+
+        alert("Could not rename folder:\n" + error.message);
+
+    }
+
+}
+
+
+async function deleteFolder(path) {
+
+    const sounds = audioFiles.filter(
+        file => file.path.startsWith(path + "/")
+    ).length;
+
+    const confirmed = confirm(
+        `Permanently delete the folder "${baseName(path)}" ` +
+        `and the ${sounds} sound(s) inside it?\n\n` +
+        "Any links to these files will stop working. This cannot be undone."
+    );
+
+    if (!confirmed) {
+        return;
+    }
+
+    try {
+
+        await postJson("/api/folder-delete", { path });
+
+        await loadFiles();
+
+    } catch (error) {
+
+        alert("Could not delete folder:\n" + error.message);
+
+    }
+
+}
+
+
+// Imports always land at the top level, so say so when browsing elsewhere
+function importNote() {
+
+    return currentFolder === ""
+        ? ""
+        : " Saved at the top level (open Home to see it).";
+
+}
+
+
 // SELECTION
 
 function toggleSelection(path, checked, shift) {
@@ -890,7 +1344,7 @@ function updateSelectionUI() {
         shownSelected > 0 && shownSelected < shownPaths.length;
 
     selectionCount.textContent = `${selected.size} selected` +
-        (hidden > 0 ? ` (${hidden} hidden by search/filter)` : "");
+        (hidden > 0 ? ` (${hidden} not shown in this view)` : "");
 
     const none = selectionBusy || selected.size === 0;
 
@@ -998,7 +1452,7 @@ async function deleteSelected() {
     const confirmed = confirm(
         `Permanently delete ${files.length} file(s)?\n\n` +
         (hidden > 0
-            ? `${hidden} of them are hidden by your current search/filter.\n\n`
+            ? `${hidden} of them are not shown in the current view (another folder, or hidden by search/filter).\n\n`
             : "") +
         "Any links to these files will stop working. This cannot be undone."
     );
@@ -1220,9 +1674,10 @@ async function importLinks() {
 
     await loadFiles();
 
-    status.textContent = failedLinks.length === 0
+    status.textContent = (failedLinks.length === 0
         ? `Imported ${imported} file(s).`
-        : `Imported ${imported} file(s). ${failedLinks.length} failed: ${lastError}`;
+        : `Imported ${imported} file(s). ${failedLinks.length} failed: ${lastError}`) +
+        (imported > 0 ? importNote() : "");
 
     button.disabled = false;
 
@@ -1297,7 +1752,7 @@ async function importZips() {
 
     await loadFiles();
 
-    status.textContent = "Done. " + results.join(" | ");
+    status.textContent = "Done. " + results.join(" | ") + importNote();
 
     setImportBusy(false);
 
@@ -1396,7 +1851,8 @@ async function importFolder() {
 
         status.textContent =
             `Imported ${imported} sound(s) into "${savedFolder}".` +
-            (failed ? ` ${failed} failed: ${lastError}` : "");
+            (failed ? ` ${failed} failed: ${lastError}` : "") +
+            importNote();
 
     } catch (error) {
 
@@ -1425,6 +1881,25 @@ document.getElementById("folderInput").addEventListener("change", importFolder);
 search.addEventListener("input", renderFiles);
 filter.addEventListener("change", renderFiles);
 sortSelect.addEventListener("change", renderFiles);
+searchAllBox.addEventListener("change", renderFiles);
+
+newFolderButton.addEventListener("click", newFolder);
+
+// Back/forward buttons and typed addresses move between folders
+window.addEventListener("hashchange", () => {
+
+    const before = currentFolder;
+
+    syncFolderFromHash();
+
+    if (currentFolder !== before) {
+        search.value = "";
+        lastClickedPath = null;
+    }
+
+    renderFiles();
+
+});
 
 selectAllBox.addEventListener("change", () => {
 

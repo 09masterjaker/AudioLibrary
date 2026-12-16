@@ -1,5 +1,6 @@
 import ipaddress
 import json
+import os
 import posixpath
 import re
 import socket
@@ -48,6 +49,10 @@ MAX_UPLOAD_SIZE = 100 * 1024 * 1024
 IMPORT_TIMEOUT = 20
 MAX_ZIP_SIZE = 500 * 1024 * 1024
 MAX_ZIP_AUDIO_TOTAL = 2 * 1024 * 1024 * 1024
+
+# Folders the library never lists, and junk files that don't block deleting a folder
+HIDDEN_FOLDER_NAMES = {"__pycache__"}
+JUNK_FILES = {".ds_store", "thumbs.db", "desktop.ini"}
 
 # Only the library page itself may send import/rename requests
 ALLOWED_ORIGINS = {"http://localhost:8000", "http://127.0.0.1:8000"}
@@ -300,6 +305,108 @@ def import_zip(archive_file, zip_name):
     return folder.name, imported, skipped
 
 
+def is_hidden_folder_name(name):
+    return name.startswith(".") or name in HIDDEN_FOLDER_NAMES
+
+
+def list_folders():
+    """Every folder inside the library, as relative paths like 'Pack/Drums'."""
+    folders = []
+
+    for current, dirs, _ in os.walk(ROOT):
+        dirs[:] = [
+            name for name in dirs
+            if not is_hidden_folder_name(name)
+            and not (Path(current) / name).is_symlink()
+        ]
+
+        for name in dirs:
+            folders.append((Path(current) / name).relative_to(ROOT).as_posix())
+
+    folders.sort(key=str.lower)
+    return folders
+
+
+def find_library_folder(relative_text, allow_root=False):
+    """Return a folder inside the library for a relative path, or None."""
+    if not isinstance(relative_text, str):
+        return None
+
+    if relative_text == "":
+        return ROOT if allow_root else None
+
+    relative = Path(relative_text)
+    path = (ROOT / relative).resolve()
+
+    if (
+        relative.is_absolute()
+        or ".." in relative.parts
+        or any(is_hidden_folder_name(part) for part in relative.parts)
+        or path == ROOT
+        or ROOT not in path.parents
+        or not path.is_dir()
+    ):
+        return None
+
+    return path
+
+
+def valid_folder_name(name):
+    return (
+        isinstance(name, str)
+        and name != ""
+        and clean_filename(name) == name
+        and not is_hidden_folder_name(name)
+    )
+
+
+def delete_folder_tree(folder):
+    """Delete a folder with all its audio. Refuses (and deletes nothing) if
+    anything other than audio, partial downloads or system junk is inside."""
+    audio_files = []
+    folders = []
+
+    for current, dirs, files in os.walk(folder, followlinks=False):
+        current_path = Path(current)
+
+        for name in dirs:
+            if (current_path / name).is_symlink():
+                raise ImportFailed(
+                    409, f'Folder contains a shortcut ("{name}"), so it was not deleted'
+                )
+
+        folders.append(current_path)
+
+        for name in files:
+            path = current_path / name
+            lowered = name.lower()
+
+            if path.is_symlink():
+                raise ImportFailed(
+                    409, f'Folder contains a shortcut ("{name}"), so it was not deleted'
+                )
+
+            if (
+                path.suffix.lower() in AUDIO_TYPES
+                or lowered in JUNK_FILES
+                or lowered.startswith("._")
+                or lowered.endswith(".part")
+            ):
+                audio_files.append(path)
+            else:
+                raise ImportFailed(
+                    409,
+                    f'Folder contains a non-audio file ("{name}"), so it was not deleted'
+                )
+
+    for path in audio_files:
+        path.unlink()
+
+    # Deepest folders first, so each one is empty by the time it's removed
+    for path in sorted(folders, key=lambda p: len(p.parts), reverse=True):
+        path.rmdir()
+
+
 def find_library_file(relative_text):
     """Return the audio file inside the library for a relative path, or None."""
     relative = Path(relative_text)
@@ -377,6 +484,12 @@ class AudioHandler(SimpleHTTPRequestHandler):
                 if file.suffix.lower() not in AUDIO_TYPES:
                     continue
 
+                if any(
+                    is_hidden_folder_name(part)
+                    for part in file.relative_to(ROOT).parts[:-1]
+                ):
+                    continue
+
                 relative = file.relative_to(ROOT).as_posix()
                 info = file.stat()
 
@@ -399,6 +512,10 @@ class AudioHandler(SimpleHTTPRequestHandler):
             self.wfile.write(data)
             return
 
+        if urlsplit(self.path).path == "/api/folders":
+            self.send_json(200, list_folders())
+            return
+
         super().do_GET()
 
     def do_POST(self):
@@ -406,7 +523,8 @@ class AudioHandler(SimpleHTTPRequestHandler):
 
         if route.path not in (
             "/api/import", "/api/rename", "/api/delete",
-            "/api/import-zip", "/api/folder-create", "/api/folder-upload"
+            "/api/import-zip", "/api/folder-create", "/api/folder-upload",
+            "/api/folder-make", "/api/folder-rename", "/api/folder-delete"
         ):
             self.send_error(404)
             return
@@ -435,6 +553,18 @@ class AudioHandler(SimpleHTTPRequestHandler):
 
         if route.path == "/api/folder-upload":
             self.handle_folder_upload(parse_qs(route.query))
+            return
+
+        if route.path == "/api/folder-make":
+            self.handle_folder_make()
+            return
+
+        if route.path == "/api/folder-rename":
+            self.handle_folder_rename()
+            return
+
+        if route.path == "/api/folder-delete":
+            self.handle_folder_delete()
             return
 
         self.handle_rename()
@@ -647,6 +777,112 @@ class AudioHandler(SimpleHTTPRequestHandler):
             return
 
         self.send_json(201, {"name": saved.name})
+
+    def handle_folder_make(self):
+        try:
+            data = self.read_json()
+
+            if data is None:
+                self.send_error(400, "Invalid request size")
+                return
+
+            parent = find_library_folder(data["parent"], allow_root=True)
+            name = data["name"]
+
+        except (KeyError, ValueError, TypeError):
+            self.send_error(400, "Invalid request")
+            return
+
+        if parent is None:
+            self.send_error(400, "Invalid parent folder")
+            return
+
+        if not valid_folder_name(name):
+            self.send_error(400, "Invalid folder name")
+            return
+
+        try:
+            (parent / name).mkdir()
+        except FileExistsError:
+            self.send_error(409, "A folder with that name already exists")
+            return
+        except OSError:
+            self.send_error(500, "Could not create the folder")
+            return
+
+        self.send_json(201, {"path": (parent / name).relative_to(ROOT).as_posix()})
+
+    def handle_folder_rename(self):
+        try:
+            data = self.read_json()
+
+            if data is None:
+                self.send_error(400, "Invalid request size")
+                return
+
+            folder = find_library_folder(data["path"])
+            name = data["name"]
+
+        except (KeyError, ValueError, TypeError):
+            self.send_error(400, "Invalid request")
+            return
+
+        if folder is None:
+            self.send_error(400, "Invalid folder")
+            return
+
+        if not valid_folder_name(name):
+            self.send_error(400, "Invalid folder name")
+            return
+
+        new_path = folder.with_name(name)
+
+        try:
+            if new_path.exists() and not new_path.samefile(folder):
+                self.send_error(409, "A folder with that name already exists")
+                return
+
+            if new_path != folder:
+                folder.rename(new_path)
+
+        except OSError:
+            self.send_error(500, "Could not rename the folder")
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def handle_folder_delete(self):
+        try:
+            data = self.read_json()
+
+            if data is None:
+                self.send_error(400, "Invalid request size")
+                return
+
+            folder = find_library_folder(data["path"])
+
+        except (KeyError, ValueError, TypeError):
+            self.send_error(400, "Invalid request")
+            return
+
+        if folder is None:
+            self.send_error(400, "Invalid folder")
+            return
+
+        try:
+            delete_folder_tree(folder)
+        except ImportFailed as error:
+            self.send_error(error.code, error.message)
+            return
+        except OSError:
+            self.send_error(500, "Could not delete the folder")
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def handle_delete(self):
         try:
