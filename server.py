@@ -327,6 +327,37 @@ def list_folders():
     return folders
 
 
+def list_audio_files():
+    """Every audio file in the library, with size and modified time."""
+    files = []
+
+    for file in ROOT.rglob("*"):
+        if not file.is_file():
+            continue
+
+        if file.suffix.lower() not in AUDIO_TYPES:
+            continue
+
+        if any(
+            is_hidden_folder_name(part)
+            for part in file.relative_to(ROOT).parts[:-1]
+        ):
+            continue
+
+        info = file.stat()
+
+        files.append({
+            "name": file.name,
+            "path": file.relative_to(ROOT).as_posix(),
+            "type": file.suffix.lower(),
+            "size": info.st_size,
+            "modified": info.st_mtime
+        })
+
+    files.sort(key=lambda x: x["path"].lower())
+    return files
+
+
 def find_library_folder(relative_text, allow_root=False):
     """Return a folder inside the library for a relative path, or None."""
     if not isinstance(relative_text, str):
@@ -474,45 +505,21 @@ class AudioHandler(SimpleHTTPRequestHandler):
             self.wfile.write(body)
 
     def do_GET(self):
-        if urlsplit(self.path).path == "/api/files":
-            files = []
+        route = urlsplit(self.path).path
 
-            for file in ROOT.rglob("*"):
-                if not file.is_file():
-                    continue
-
-                if file.suffix.lower() not in AUDIO_TYPES:
-                    continue
-
-                if any(
-                    is_hidden_folder_name(part)
-                    for part in file.relative_to(ROOT).parts[:-1]
-                ):
-                    continue
-
-                relative = file.relative_to(ROOT).as_posix()
-                info = file.stat()
-
-                files.append({
-                    "name": file.name,
-                    "path": relative,
-                    "type": file.suffix.lower(),
-                    "size": info.st_size,
-                    "modified": info.st_mtime
-                })
-
-            files.sort(key=lambda x: x["path"].lower())
-
-            data = json.dumps(files).encode("utf-8")
-
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+        # One request returns everything the page needs to start
+        if route == "/api/library":
+            self.send_json(200, {
+                "files": list_audio_files(),
+                "folders": list_folders()
+            })
             return
 
-        if urlsplit(self.path).path == "/api/folders":
+        if route == "/api/files":
+            self.send_json(200, list_audio_files())
+            return
+
+        if route == "/api/folders":
             self.send_json(200, list_folders())
             return
 
