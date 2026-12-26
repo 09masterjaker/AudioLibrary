@@ -501,21 +501,47 @@ const deleteSelectedButton = document.getElementById("deleteSelected");
 const clearSelectionButton = document.getElementById("clearSelection");
 
 
+// One request gets files and folders together. If the connection is dropped
+// (it can happen with a busy local connection), try again a couple of times.
+async function fetchLibrary() {
+
+    let lastError = null;
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+
+        try {
+
+            const response = await fetch("/api/library");
+
+            if (!response.ok) {
+                throw new Error(`Server returned ${response.status}`);
+            }
+
+            return await response.json();
+
+        } catch (error) {
+
+            lastError = error;
+
+            await new Promise(resolve => setTimeout(resolve, 300 * attempt));
+
+        }
+
+    }
+
+    throw lastError;
+
+}
+
+
 async function loadFiles() {
 
     try {
 
-        const [filesResponse, foldersResponse] = await Promise.all([
-            fetch("/api/files"),
-            fetch("/api/folders")
-        ]);
+        const library = await fetchLibrary();
 
-        if (!filesResponse.ok || !foldersResponse.ok) {
-            throw new Error("Could not load files");
-        }
-
-        audioFiles = await filesResponse.json();
-        folders = await foldersResponse.json();
+        audioFiles = library.files;
+        folders = library.folders;
         folderSet = new Set(folders);
 
         // Forget selected files that no longer exist (deleted or renamed)
@@ -533,7 +559,9 @@ async function loadFiles() {
 
     } catch (error) {
 
-        stats.textContent = "Failed to load audio library.";
+        stats.textContent =
+            `Failed to load audio library (${error.message}). ` +
+            "Check that the server is still running in your terminal.";
         console.error(error);
 
     }
@@ -732,7 +760,11 @@ async function measureLengths() {
         while (queue.length > 0) {
 
             const file = queue.shift();
-            const seconds = await probeLength(file);
+            let seconds = await probeLength(file);
+
+            if (seconds === null) {
+                seconds = await probeLength(file);
+            }
 
             // A newer run (after a rename, delete or import) took over
             if (run !== measureRun) {
