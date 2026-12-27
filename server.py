@@ -55,7 +55,7 @@ HIDDEN_FOLDER_NAMES = {"__pycache__"}
 JUNK_FILES = {".ds_store", "thumbs.db", "desktop.ini"}
 
 # Only the library page itself may send import/rename requests
-ALLOWED_ORIGINS = {"http://localhost:8000", "http://127.0.0.1:8000"}
+ALLOWED_ORIGINS = {"http://localhost:8001", "http://127.0.0.1:8001"}
 
 
 class ImportFailed(Exception):
@@ -925,7 +925,7 @@ def open_library():
     """Open the library in the default browser: a new tab in the existing
     window, or a new window if the browser isn't open."""
     try:
-        opened = webbrowser.open("http://localhost:8000")
+        opened = webbrowser.open("http://localhost:8001")
     except Exception:
         opened = False
 
@@ -936,18 +936,18 @@ def open_library():
 if __name__ == "__main__":
     try:
         server = ThreadingHTTPServer(
-            ("127.0.0.1", 8000),
+            ("127.0.0.1", 8001),
             AudioHandler
         )
     except OSError:
-        print("Port 8000 is already in use. The server may already be running.")
+        print("Port 8001 is already in use. The server may already be running.")
         open_library()
         raise SystemExit(1)
 
     print("=" * 40)
     print("       AUDIO SERVER RUNNING")
     print("=" * 40)
-    print("Library: http://localhost:8000")
+    print("Library: http://localhost:8001")
     print("Press CTRL+C to stop.")
 
     # Open in a thread so a slow browser launch never delays the server
