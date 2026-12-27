@@ -912,9 +912,7 @@ function renderFiles() {
 
         copyButton.onclick = async () => {
 
-            try {
-
-                await navigator.clipboard.writeText(url);
+            if (await copyText(url)) {
 
                 copyButton.textContent = "Copied!";
 
@@ -922,8 +920,9 @@ function renderFiles() {
                     copyButton.textContent = "Copy URL";
                 }, 1500);
 
-            } catch {
+            } else {
 
+                // Last resort if the browser refuses to copy
                 window.prompt("Copy this URL:", url);
 
             }
@@ -1414,33 +1413,44 @@ function selectedFiles() {
 
 async function copyText(text) {
 
-    try {
-
-        await navigator.clipboard.writeText(text);
-        return true;
-
-    } catch {
+    // The modern clipboard only works on https:// pages and localhost, not on
+    // plain addresses like http://100.115.92.26:8001, so use it only when allowed
+    if (navigator.clipboard && window.isSecureContext) {
 
         try {
 
-            const area = document.createElement("textarea");
-            area.value = text;
-            area.style.position = "fixed";
-            area.style.opacity = "0";
-
-            document.body.append(area);
-            area.select();
-
-            const copied = document.execCommand("copy");
-            area.remove();
-
-            return copied;
+            await navigator.clipboard.writeText(text);
+            return true;
 
         } catch {
 
-            return false;
+            // fall through to the older method
 
         }
+
+    }
+
+    // Older method that works on any page (runs straight from the click)
+    try {
+
+        const area = document.createElement("textarea");
+        area.value = text;
+        area.setAttribute("readonly", "");
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+
+        document.body.append(area);
+        area.select();
+        area.setSelectionRange(0, text.length);
+
+        const copied = document.execCommand("copy");
+        area.remove();
+
+        return copied;
+
+    } catch {
+
+        return false;
 
     }
 
