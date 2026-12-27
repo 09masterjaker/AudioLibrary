@@ -974,13 +974,36 @@ class AudioHandler(SimpleHTTPRequestHandler):
         self.end_headers()
 
 
-def library_url():
-    """penguin.linux.test on a Chromebook (when it resolves), else localhost."""
+# The private network a Chromebook's Linux container lives on
+CHROMEBOOK_NETWORK = ipaddress.ip_network("100.115.92.0/24")
+
+
+def chromebook_address():
+    """This Linux container's own address (like 100.115.92.26) when running
+    on a Chromebook, otherwise None."""
     try:
-        socket.gethostbyname("penguin.linux.test")
-        return f"http://penguin.linux.test:{PORT}"
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            # Picks the outgoing network address; nothing is actually sent
+            probe.connect(("203.0.113.1", 9))
+            address = probe.getsockname()[0]
     except OSError:
-        return f"http://localhost:{PORT}"
+        return None
+
+    if ipaddress.ip_address(address) in CHROMEBOOK_NETWORK:
+        return address
+
+    return None
+
+
+def library_url():
+    """The address that works in the browser: the container's own address on
+    a Chromebook (localhost often doesn't reach Linux there), else localhost."""
+    address = chromebook_address()
+
+    if address:
+        return f"http://{address}:{PORT}"
+
+    return f"http://localhost:{PORT}"
 
 
 def open_library():
@@ -1015,7 +1038,11 @@ if __name__ == "__main__":
     print("       AUDIO SERVER RUNNING")
     print("=" * 40)
     print(f"Library: http://localhost:{PORT}")
-    print(f"On a Chromebook, also: http://penguin.linux.test:{PORT}")
+
+    address = chromebook_address()
+
+    if address:
+        print(f"On this Chromebook, use: http://{address}:{PORT}")
 
     if HOST != "127.0.0.1":
         print("Listening on all addresses: anything that can reach this "
