@@ -54,8 +54,51 @@ MAX_ZIP_AUDIO_TOTAL = 2 * 1024 * 1024 * 1024
 HIDDEN_FOLDER_NAMES = {"__pycache__"}
 JUNK_FILES = {".ds_store", "thumbs.db", "desktop.ini"}
 
-# Only the library page itself may send import/rename requests
-ALLOWED_ORIGINS = {"http://localhost:8001", "http://127.0.0.1:8001"}
+# Where the server listens. "0.0.0.0" also makes it reachable from outside
+# Linux, such as http://penguin.linux.test:8001 on a Chromebook. Use
+# "127.0.0.1" instead to allow only programs on this same computer.
+HOST = "0.0.0.0"
+PORT = 8001
+
+# Host names the library answers to. Requests addressed to any other name are
+# refused, which stops other websites from reaching the library through
+# "DNS rebinding". Plain IP addresses are always allowed.
+ALLOWED_HOSTS = {"localhost", "penguin.linux.test"}
+
+
+def host_allowed(hostname):
+    """True for the names above and for numeric IP addresses."""
+    if hostname in ALLOWED_HOSTS:
+        return True
+
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        return False
+
+
+def request_host_allowed(host_header):
+    if not host_header:
+        return True
+
+    try:
+        return host_allowed(urlsplit("//" + host_header).hostname or "")
+    except ValueError:
+        return False
+
+
+def origin_allowed(origin):
+    """Only the library page itself may send import/rename/delete requests."""
+    try:
+        parts = urlsplit(origin)
+        return (
+            parts.scheme == "http"
+            and host_allowed(parts.hostname or "")
+            and (parts.port or 80) == PORT
+        )
+    except ValueError:
+        return False
 
 
 class ImportFailed(Exception):
@@ -484,6 +527,16 @@ class AudioHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(ROOT), **kwargs)
 
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+
+        if not request_host_allowed(self.headers.get("Host")):
+            self.send_error(403, "Unknown host name")
+            return False
+
+        return True
+
     def end_headers(self):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
@@ -538,7 +591,7 @@ class AudioHandler(SimpleHTTPRequestHandler):
 
         origin = self.headers.get("Origin")
 
-        if origin and origin not in ALLOWED_ORIGINS:
+        if origin and not origin_allowed(origin):
             self.send_error(403, "Requests from other websites are not allowed")
             return
 
@@ -921,11 +974,20 @@ class AudioHandler(SimpleHTTPRequestHandler):
         self.end_headers()
 
 
+def library_url():
+    """penguin.linux.test on a Chromebook (when it resolves), else localhost."""
+    try:
+        socket.gethostbyname("penguin.linux.test")
+        return f"http://penguin.linux.test:{PORT}"
+    except OSError:
+        return f"http://localhost:{PORT}"
+
+
 def open_library():
     """Open the library in the default browser: a new tab in the existing
     window, or a new window if the browser isn't open."""
     try:
-        opened = webbrowser.open("http://localhost:8001")
+        opened = webbrowser.open(library_url())
     except Exception:
         opened = False
 
@@ -933,21 +995,32 @@ def open_library():
         print("Could not open a browser automatically. Open the link above yourself.")
 
 
+class LibraryServer(ThreadingHTTPServer):
+    # Allow a burst of connections to queue up instead of being refused
+    request_queue_size = 128
+
+
 if __name__ == "__main__":
     try:
-        server = ThreadingHTTPServer(
-            ("127.0.0.1", 8001),
+        server = LibraryServer(
+            (HOST, PORT),
             AudioHandler
         )
     except OSError:
-        print("Port 8001 is already in use. The server may already be running.")
+        print(f"Port {PORT} is already in use. The server may already be running.")
         open_library()
         raise SystemExit(1)
 
     print("=" * 40)
     print("       AUDIO SERVER RUNNING")
     print("=" * 40)
-    print("Library: http://localhost:8001")
+    print(f"Library: http://localhost:{PORT}")
+    print(f"On a Chromebook, also: http://penguin.linux.test:{PORT}")
+
+    if HOST != "127.0.0.1":
+        print("Listening on all addresses: anything that can reach this "
+              "computer's network can use the library.")
+
     print("Press CTRL+C to stop.")
 
     # Open in a thread so a slow browser launch never delays the server
